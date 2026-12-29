@@ -1,0 +1,17 @@
+# Prometheus alert rules, for the monitoring phase.
+groups:
+  - name: seatrush
+    rules:
+      - alert: OutboxBacklogGrowing
+        expr: deriv(seatrush_outbox_unsent[5m]) > 0 and seatrush_outbox_unsent > 100
+        for: 5m
+        labels: {severity: warning}
+        annotations:
+          summary: Unsent outbox events keep growing
+          description: "{{ $value }} events are waiting. Check Kafka and outbox-relay."
+      - alert: TicketJobsDeadLettered
+        expr: seatrush_rabbitmq_queue_messages{queue="tickets.dead"} > 0
+        for: 1m
+        labels: {severity: warning}
+        annotations:
+          summary: A ticket job failed every retry

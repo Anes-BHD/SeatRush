@@ -1,0 +1,152 @@
+name: seatrush
+
+# The passwords below are defaults for a laptop. Nothing but the frontend listens
+# beyond localhost. Put your own values in .env (see .env.example).
+x-backend: &backend
+  image: seatrush-backend
+  restart: unless-stopped
+  init: true
+  stop_grace_period: 30s
+  mem_limit: 128m
+  environment: &env
+    DATABASE_URL: postgresql://seatrush:${DB_PASSWORD:-seatrush-dev}@postgres:5432/seatrush
+    KAFKA_BOOTSTRAP: kafka:9092
+    RABBITMQ_URL: amqp://seatrush:${RABBITMQ_PASSWORD:-seatrush-dev}@rabbitmq:5672/
+    OTEL_EXPORTER_OTLP_ENDPOINT: ${OTEL_EXPORTER_OTLP_ENDPOINT:-}
+    TICKET_RETRY_BASE_SECONDS: ${TICKET_RETRY_BASE_SECONDS:-1}
+  depends_on:
+    init:
+      condition: service_completed_successfully
+
+x-worker-health: &worker-health
+  test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:9000/readyz', timeout=2)"]
+  interval: 10s
+  timeout: 5s
+  start_period: 30s
+  start_interval: 1s
+
+x-api-health: &api-health
+  <<: *worker-health
+  test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/readyz', timeout=2)"]
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    mem_limit: 256m
+    environment:
+      POSTGRES_USER: seatrush
+      POSTGRES_DB: seatrush
+      POSTGRES_PASSWORD: ${DB_PASSWORD:-seatrush-dev}
+    volumes: [postgres-data:/var/lib/postgresql/data]
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "seatrush", "-h", "127.0.0.1"]
+      interval: 5s
+      start_period: 30s
+      start_interval: 1s
+
+  kafka:
+    image: apache/kafka:3.9.1
+    restart: unless-stopped
+    mem_limit: 768m
+    environment:
+      KAFKA_HEAP_OPTS: -Xms256m -Xmx384m
+      KAFKA_NODE_ID: 1
+      KAFKA_PROCESS_ROLES: broker,controller
+      KAFKA_LISTENERS: PLAINTEXT://:9092,CONTROLLER://:9093
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:9092
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@kafka:9093
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: "false"
+      KAFKA_OFFSETS_TOPIC_NUM_PARTITIONS: 6
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
+      KAFKA_LOG_DIRS: /var/lib/kafka/data
+    volumes: [kafka-data:/var/lib/kafka/data]
+    healthcheck:
+      test: ["CMD", "nc", "-z", "localhost", "9092"]
+      interval: 5s
+      start_period: 60s
+      start_interval: 1s
+
+  rabbitmq:
+    image: rabbitmq:4.1-management-alpine
+    restart: unless-stopped
+    hostname: rabbitmq # queues are stored under the node name
+    mem_limit: 384m
+    environment:
+      RABBITMQ_DEFAULT_USER: seatrush
+      RABBITMQ_DEFAULT_PASS: ${RABBITMQ_PASSWORD:-seatrush-dev}
+    ports: ["127.0.0.1:15672:15672"] # management page, for the dead-letter queue
+    volumes: [rabbitmq-data:/var/lib/rabbitmq]
+    healthcheck:
+      test: ["CMD", "nc", "-z", "localhost", "5672"]
+      interval: 5s
+      start_period: 60s
+      start_interval: 1s
+
+  init:
+    <<: *backend
+    build: ./backend
+    restart: "no"
+    command: python -m seatrush.init
+    environment:
+      <<: *env
+      SEED_SEATS: ${SEED_SEATS:-100}
+      SEED_SALE_STARTS_IN: ${SEED_SALE_STARTS_IN:-30}
+    depends_on:
+      postgres: {condition: service_healthy}
+      kafka: {condition: service_healthy}
+      rabbitmq: {condition: service_healthy}
+
+  order-api:
+    <<: *backend
+    command: python -m seatrush.order_api
+    ports: ["127.0.0.1:8000:8000"]
+    healthcheck: *api-health
+
+  outbox-relay:
+    <<: *backend
+    command: python -m seatrush.outbox_relay
+    healthcheck: *worker-health
+
+  inventory:
+    <<: *backend
+    command: python -m seatrush.inventory
+    healthcheck: *worker-health
+
+  ticket-worker:
+    <<: *backend
+    command: python -m seatrush.ticket_worker
+    mem_limit: 192m
+    healthcheck: *worker-health
+
+  analytics-consumer:
+    <<: *backend
+    command: python -m seatrush.analytics_consumer
+    healthcheck: *worker-health
+
+  analytics-api:
+    <<: *backend
+    command: python -m seatrush.analytics_api
+    healthcheck: *api-health
+
+  frontend:
+    build: ./frontend
+    restart: unless-stopped
+    mem_limit: 64m
+    ports: ["${FRONTEND_PORT:-8080}:8080"]
+    depends_on: [order-api, analytics-api]
+    healthcheck:
+      test: ["CMD", "wget", "-qO", "/dev/null", "http://127.0.0.1:8080/healthz"]
+      interval: 10s
+      start_period: 10s
+      start_interval: 1s
+
+volumes:
+  postgres-data:
+  kafka-data:
+  rabbitmq-data:

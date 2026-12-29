@@ -1,0 +1,36 @@
+name: ci
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  unit:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: {python-version: "3.12"}
+      - run: pip install -r backend/requirements-dev.txt
+      - run: pytest
+        working-directory: backend
+      - uses: actions/setup-node@v4
+        with: {node-version: 22, cache: npm, cache-dependency-path: frontend/package-lock.json}
+      - run: npm ci && npm test && npm run build
+        working-directory: frontend
+
+  end-to-end:
+    runs-on: ubuntu-24.04
+    needs: unit
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: {python-version: "3.12"}
+      - run: docker compose up -d --build --wait
+      - run: pip install -r tests/requirements.txt && playwright install --with-deps chromium
+      - run: pytest tests/e2e -v -s
+      - if: failure()
+        run: docker compose ps -a && docker compose logs --tail 200

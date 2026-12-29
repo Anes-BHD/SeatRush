@@ -1,0 +1,37 @@
+server {
+    listen 8080;
+    server_tokens off;
+    root /usr/share/nginx/html;
+
+    # Look the APIs up again after they restart or move.
+    resolver ${NGINX_LOCAL_RESOLVERS} valid=5s ipv6=off;
+    set $order_api ${ORDER_API_URL};
+    set $analytics_api ${ANALYTICS_API_URL};
+
+    add_header X-Content-Type-Options nosniff;
+
+    location = /healthz { access_log off; return 200 "ok"; }
+
+    location /api/stats/ {
+        proxy_pass $analytics_api;
+        proxy_http_version 1.1;
+        proxy_set_header Connection "";
+        proxy_buffering off;
+        proxy_read_timeout 1h;
+    }
+
+    location /api/ {
+        proxy_pass $order_api;
+        proxy_connect_timeout 3s;
+    }
+
+    location /assets/ {
+        add_header Cache-Control "public, max-age=31536000, immutable";
+        add_header X-Content-Type-Options nosniff;
+    }
+
+    # Page addresses are handled by the React router.
+    location / {
+        try_files $uri /index.html;
+    }
+}
